@@ -120,23 +120,11 @@
       /* Suma/resta atomica (para estrellas: evita contar doble) */
       runTx:async(path,fn)=>{ const r=await runTransaction(ref(db,path),fn); return {committed:r.committed, snapshot:r.snapshot?r.snapshot.val():null}; },
       seedIfEmpty:async(obj)=>{ const s=await get(ref(db,'productos')); if(!s.exists()||!Object.keys(s.val()||{}).length){ await update(ref(db,'productos'),obj); return true;} return false; },
-      nextRecibo:async()=>{
-  const resultado = await runTransaction(ref(db, 'meta/contador_recibo'), actual => {
-    // El valor guardado representa el siguiente recibo disponible.
-    // Callback puro: Firebase puede repetirlo cuando hay concurrencia.
-    if (actual != null && typeof actual !== 'number' && !(typeof actual === 'string' && /^\d+$/.test(actual))) return;
-    const siguiente = actual == null ? 1001 : Number(actual);
-    if (!Number.isSafeInteger(siguiente) || siguiente < 1001 || siguiente >= Number.MAX_SAFE_INTEGER) return;
-    return siguiente + 1;
-  }, { applyLocally: false });
-  if (!resultado.committed || !resultado.snapshot) throw new Error('No se pudo reservar un recibo único en Firebase. Revisá la conexión y los permisos del contador.');
-  const siguienteConfirmado = Number(resultado.snapshot.val());
-  if (!Number.isSafeInteger(siguienteConfirmado) || siguienteConfirmado < 1002) throw new Error('El contador de recibos devolvió un valor inválido.');
-  return String(siguienteConfirmado - 1).padStart(7, '0');
-      },
+      nextRecibo:async()=>{ const r=ref(db,'meta/contador_recibo'); const s=await get(r); const n=s.exists()?parseInt(s.val()||1001):1001; await set(r,n+1); return String(n).padStart(7,'0'); },
       /* --- Autenticacion Firebase (Email/Password) para el administrador --- */
       signIn:async(email,pass)=>{ const c=await signInWithEmailAndPassword(auth,email,pass); return c.user?c.user.uid:null; },
       signOut:async()=>{ try{ await signOut(auth); }catch(e){} },
+      idToken:async()=>{if(!auth.currentUser)throw Error("Ingresá con tu correo administrador de Firebase.");return auth.currentUser.getIdToken(true);},
       currentUid:()=>window.PG_ADMIN_UID,
       /* --- Estado real del enlace en tiempo real con la nube (.info/connected) --- */
       onConnected:(cb)=>onValue(ref(db,'.info/connected'),s=>cb(s.val()===true))
@@ -823,35 +811,14 @@ async function _estRestar(e){
    endpoint que usan la tienda y la tarjeta. Asi, si un pedido se cancela y su
    estrella se quita, el pase del cliente baja igual que la tarjeta.
    Es "disparar y olvidar": si el endpoint no responde, el panel sigue igual. */
-var PG_WALLET_EP = 'https://script.google.com/macros/s/AKfycbzj7JwoWoUV87l5bI7RB6YtYhwfG49dD-m_7Ur_053rXwtWMHEp7TyhgrmzD5NGQYvq/exec';
 async function _walletSync(telRaw){
   try{
-    var tel = String(telRaw||'').replace(/\D/g,'');
-    if(tel.length < 8) return;
-    if(!(window.PGSync && window.PGSync.ok)) return;
-    var total = 0;
-    try{ total = parseInt(await window.PGSync.pullNode('clientes/'+tel+'/total_compras'))||0; }catch(e){ total = 0; }
-    var N = 10;
-    try{
-      var cfg = (await window.PGSync.pullNode('config/fidelidad'))||{};
-      var n = parseInt(cfg.comprasPorPremio||cfg.compras_por_premio||0)||0;
-      if(n > 0) N = n;
-    }catch(e){}
-    var estr = N > 0 ? (total % N) : 0;
-    if(estr === 0 && total > 0) estr = N;
-    var cb = 'gwupd_' + Date.now() + '_' + Math.floor(Math.random()*1e6);
-    var s = document.createElement('script');
-    function clean(){ try{ delete window[cb]; }catch(_e){ window[cb] = undefined; } if(s && s.parentNode){ s.parentNode.removeChild(s); } clearTimeout(tm); }
-    var tm = setTimeout(clean, 20000);
-    window[cb] = function(){ clean(); };
-    s.onerror = function(){ clean(); };
-    s.src = PG_WALLET_EP + '?action=update' +
-            '&tel=' + encodeURIComponent(tel) +
-            '&estrellas=' + estr +
-            '&compras=' + total +
-            '&callback=' + cb;
-    document.body.appendChild(s);
-  }catch(e){}
+    const tel=String(telRaw||'').replace(/\D/g,'');
+    if(!/^[5678]\d{7}$/.test(tel))return;
+    const token=await window.PGSync.idToken();
+    const r=await fetch('https://pg-del-campo-agente.onrender.com/club/admin/actualizar-wallet',{method:'POST',headers:{'Content-Type':'text/plain',Authorization:'Bearer '+token},body:JSON.stringify({tel}),cache:'no-store',signal:AbortSignal.timeout(30000)});
+    if(!r.ok)throw Error('Wallet no se actualizó.');
+  }catch(e){console.warn('La operación de estrellas se conserva, pero Wallet no pudo actualizarse.');}
 }
 
 /* Activacion silenciosa por numero de pedido (usada al entregar un pedido).
@@ -1251,10 +1218,7 @@ function posBusca(v){ POS_BUSCA=v; const lista=PRODUCTOS.filter(p=>(POS_FILTRO==
 function addCart(id){ const p=PRODUCTOS.find(x=>x.id===id); if(!p)return; const it=CART.find(x=>x.id===id); if(it){ if(p.control&&it.q>=p.stock){toast('Sin stock suficiente');return;} it.q++; } else CART.push({id,n:p.nombre,precio:p.precio,q:1}); RENDER.vender(); }
 function cartQty(id,d){ const it=CART.find(x=>x.id===id); if(!it)return; const p=PRODUCTOS.find(x=>x.id===id); it.q+=d; if(it.q<=0){CART=CART.filter(x=>x.id!==id);} else if(p.control&&it.q>p.stock){it.q=p.stock;toast('Máximo en stock');} RENDER.vender(); }
 function cartDel(id){ CART=CART.filter(x=>x.id!==id); RENDER.vender(); }
-async function cloudNextRecibo(){
-  if(!window.PGSync || !window.PGSync.ok || !window.PGSync.nextRecibo) throw new Error('Conectá el panel a Firebase para reservar un recibo único. No se emitió ningún recibo.');
-  return await window.PGSync.nextRecibo();
-}
+async function cloudNextRecibo(){ if(window.PGSync&&window.PGSync.ok&&window.PGSync.nextRecibo){ try{ return await window.PGSync.nextRecibo(); }catch(e){} } return String(1046+VENTAS.length+1).padStart(7,'0'); }
 async function cobrar(){
   if(!CART.length)return;
   const t=posCalc();
@@ -1264,8 +1228,7 @@ async function cobrar(){
   const nombre=(POS_NOM&&POS_NOM.trim())||(cli?cli.nombre:'Mostrador');
   const tel=(POS_TEL&&POS_TEL.trim())||(cli?cli.tel:'');
   const dir=(POS_DIR&&POS_DIR.trim())||'';
-  let nro;
-  try { nro=await cloudNextRecibo(); } catch(e) { toast(e.message || 'No se pudo reservar el recibo.'); return; }
+  const nro=await cloudNextRecibo();
   CART.forEach(it=>{ const p=PRODUCTOS.find(x=>x.id===it.id); if(p&&p.control){ p.stock=Math.max(0,p.stock-it.q); cloudSetOne(p); } });
   VENTAS.push({hora:hora(),recibo:nro,origen:'Punto de Venta',cliente:nombre,total:t.total,metodo:met,sub:t.sub,ship:t.ship,desc:+(t.desc+t.promo.total+t.fiel).toFixed(2)});
   TRANSACCIONES.unshift({id:uid('TX-'),recibo:nro,fecha:fechaHora(),metodo:met,monto:t.total,estado:met.includes('Crédito')?'Pendiente':'Confirmada',origen:'Punto de Venta'});
@@ -3230,5 +3193,6 @@ RENDER.promos = function(){
 
 <!-- Puente de escritorio: base de datos local (SQLite), sincronizacion y exportacion PDF/Excel.
      Solo se activa dentro de la app de escritorio; en el navegador no cambia nada. -->
+<script type="module" src="pg-club-pin-admin.js"></script>
 </body>
 </html>
